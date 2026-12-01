@@ -1,0 +1,6 @@
+# Local development only. Copy to .dev.vars (which is git-ignored) and fill in.
+# In production the key is a Worker secret: npx wrangler secret put ANTHROPIC_API_KEY
+ANTHROPIC_API_KEY=
+
+# Optional: Cloudflare Turnstile secret. When set, every request must carry a valid token.
+# TURNSTILE_SECRET=

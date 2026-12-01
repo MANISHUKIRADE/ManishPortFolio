@@ -1,5 +1,4 @@
-import { motion, AnimatePresence } from "framer-motion";
-import { MessageCircle, X, Send, Bot, User } from "lucide-react";
+import { MessageCircle, X, Send } from "lucide-react";
 import { useState, useRef, useEffect } from "react";
 import TypewriterText from "./ui/TypewriterText";
 import { usePrefersReducedMotion } from "../hooks/usePrefersReducedMotion";
@@ -10,6 +9,7 @@ interface Message {
   role: "user" | "assistant";
   content: string;
   timestamp: Date;
+  isError?: boolean;
 }
 
 const quickPrompts = [
@@ -49,15 +49,27 @@ const removeReasoningTags = (content: string): string => {
   return cleaned.trim();
 };
 
+// Where the chat proxy lives. Empty means same origin (the Vite dev proxy).
+const CHAT_API_URL = (
+  (import.meta.env.VITE_CHAT_API_URL as string | undefined) ?? ""
+).replace(/\/$/, "");
+const MAX_MESSAGE_CHARS = 1000;
+const MAX_HISTORY_MESSAGES = 20;
+const GENERIC_ERROR =
+  "Sorry, the assistant is unavailable right now. Please try again in a little while.";
+
 const INITIAL_GREETING =
   "Hi! I'm Manish's AI assistant. Ask me about his production RAG systems, Generative AI work, cloud migrations, or compliance certifications. What would you like to know?";
 
 const ChatbotWidget = ({
   isOpen,
   onToggle,
+  hideLauncher = false,
 }: {
   isOpen: boolean;
   onToggle: () => void;
+  /** Set when another control (the dock) opens the assistant. */
+  hideLauncher?: boolean;
 }) => {
   useScrollLock(isOpen);
   const reducedMotion = usePrefersReducedMotion();
@@ -90,66 +102,105 @@ const ChatbotWidget = ({
   }, [isOpen]);
 
   const sendMessage = async (content: string) => {
-    if (!content.trim() || isLoading) return;
+    const text = content.trim();
+    if (!text || isLoading) return;
+
+    const showError = (errorText: string) => {
+      setMessages((prev: Message[]) => {
+        const updated = [...prev];
+        const last = updated[updated.length - 1];
+        if (last && last.role === "assistant" && !last.content) {
+          updated[updated.length - 1] = {
+            ...last,
+            content: errorText,
+            isError: true,
+          };
+        } else {
+          updated.push({
+            id: (Date.now() + 2).toString(),
+            role: "assistant",
+            content: errorText,
+            timestamp: new Date(),
+            isError: true,
+          });
+        }
+        return updated;
+      });
+    };
+
+    if (text.length > MAX_MESSAGE_CHARS) {
+      showError(
+        `Please keep your message under ${MAX_MESSAGE_CHARS} characters.`,
+      );
+      return;
+    }
 
     const userMessage: Message = {
       id: Date.now().toString(),
       role: "user",
-      content: content.trim(),
+      content: text,
       timestamp: new Date(),
     };
 
-    setMessages((prev: Message[]) => [...prev, userMessage]);
+    // Only real conversation turns go to the server: no greeting, no error notices.
+    const outgoing = [...messages, userMessage]
+      .filter((m) => m.id !== "1" && !m.isError && m.content.trim())
+      .slice(-MAX_HISTORY_MESSAGES)
+      .map((m) => ({ role: m.role, content: m.content }));
+
+    setMessages((prev: Message[]) => [
+      ...prev,
+      userMessage,
+      {
+        id: (Date.now() + 1).toString(),
+        role: "assistant",
+        content: "",
+        timestamp: new Date(),
+      },
+    ]);
     setInput("");
     setIsLoading(true);
 
-    const assistantMessage: Message = {
-      id: (Date.now() + 1).toString(),
-      role: "assistant",
-      content: "",
-      timestamp: new Date(),
-    };
-
-    setMessages((prev: Message[]) => [...prev, assistantMessage]);
-
     try {
-      const apiUrl =
-        (import.meta.env.VITE_API_URL as string) ||
-        "https://ragbackend-pj8k.onrender.com";
-      console.log("Sending request to:", `${apiUrl}/api/chat`);
-
-      const response = await fetch(`${apiUrl}/api/chat`, {
+      const response = await fetch(`${CHAT_API_URL}/api/chat`, {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          message: content.trim(),
-          history: messages.map((m: Message) => ({
-            role: m.role,
-            content: m.content,
-          })),
-        }),
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ messages: outgoing }),
       });
 
-      console.log("Response status:", response.status, response.statusText);
-
-      if (!response.ok) {
-        const errorText = await response.text();
-        console.error("Error response:", errorText);
-        throw new Error(`HTTP error! status: ${response.status}: ${errorText}`);
+      if (response.status === 429) {
+        showError(
+          "You've reached the message limit for now. Please try again later, or reach Manish through the contact section.",
+        );
+        return;
       }
-
-      // Handle streaming response (Server-Sent Events)
-      const reader = response.body?.getReader();
+      const reader = response.ok ? response.body?.getReader() : undefined;
       if (!reader) {
-        throw new Error("No response body");
+        showError(GENERIC_ERROR);
+        return;
       }
 
       const decoder = new TextDecoder();
       let buffer = "";
+      let received = false;
 
-      while (true) {
+      const append = (chunk: string) => {
+        received = true;
+        setMessages((prev: Message[]) => {
+          const updated = [...prev];
+          const last = updated[updated.length - 1];
+          if (last && last.role === "assistant") {
+            updated[updated.length - 1] = {
+              ...last,
+              content: last.content + chunk,
+            };
+          }
+          return updated;
+        });
+      };
+
+      let finished = false;
+      while (!finished) {
         const { done, value } = await reader.read();
         if (done) break;
 
@@ -158,118 +209,26 @@ const ChatbotWidget = ({
         buffer = lines.pop() || "";
 
         for (const line of lines) {
-          if (line.startsWith("data: ")) {
-            const data = line.slice(6).trim();
-            if (data === "[DONE]" || data.includes("[DONE]")) {
-              setIsLoading(false);
-              // Clean up any remaining reasoning tags in the final message
-              setMessages((prev: Message[]) => {
-                const updated = [...prev];
-                const lastMessage = updated[updated.length - 1];
-                if (lastMessage && lastMessage.role === "assistant") {
-                  updated[updated.length - 1] = {
-                    ...lastMessage,
-                    content: removeReasoningTags(lastMessage.content),
-                  };
-                }
-                return updated;
-              });
-              return;
+          if (!line.startsWith("data: ")) continue;
+          const data = line.slice(6).trim();
+          if (data === "[DONE]") {
+            finished = true;
+            break;
+          }
+          try {
+            const parsed = JSON.parse(data);
+            if (typeof parsed.content === "string" && parsed.content) {
+              append(parsed.content);
             }
-
-            // Skip empty data lines
-            if (!data || data === "{}") continue;
-
-            try {
-              const parsed = JSON.parse(data);
-              if (parsed.content) {
-                // Remove reasoning tags before adding to message
-                const cleanContent = removeReasoningTags(parsed.content);
-                // Skip empty content after cleaning
-                if (cleanContent && cleanContent.length > 0) {
-                  setMessages((prev: Message[]) => {
-                    const updated = [...prev];
-                    const lastMessage = updated[updated.length - 1];
-                    if (lastMessage && lastMessage.role === "assistant") {
-                      // Get current content and clean it, then append new content
-                      const currentContent = removeReasoningTags(
-                        lastMessage.content,
-                      );
-                      const newContent = currentContent + cleanContent;
-                      updated[updated.length - 1] = {
-                        ...lastMessage,
-                        content: removeReasoningTags(newContent),
-                      };
-                    }
-                    return updated;
-                  });
-                }
-              }
-            } catch (e) {
-              // Ignore parse errors for incomplete JSON or malformed data
-              // This is normal during streaming
-            }
+          } catch {
+            // Incomplete line; the rest arrives in the next chunk.
           }
         }
       }
-    } catch (error) {
-      console.error("Error sending message:", error);
-      const errorMessage =
-        error instanceof Error ? error.message : "Unknown error";
 
-      // Check if it's a connection error
-      if (
-        errorMessage.includes("Failed to fetch") ||
-        errorMessage.includes("NetworkError")
-      ) {
-        setMessages((prev: Message[]) => {
-          const updated = [...prev];
-          const lastMessage = updated[updated.length - 1];
-          if (
-            lastMessage &&
-            lastMessage.role === "assistant" &&
-            !lastMessage.content
-          ) {
-            updated[updated.length - 1] = {
-              ...lastMessage,
-              content:
-                "Unable to connect to the server. Please make sure the backend is running on https://ragbackend-pj8k.onrender.com",
-            };
-          } else {
-            updated.push({
-              id: (Date.now() + 1).toString(),
-              role: "assistant",
-              content:
-                "Unable to connect to the server. Please make sure the backend is running on https://ragbackend-pj8k.onrender.com",
-              timestamp: new Date(),
-            });
-          }
-          return updated;
-        });
-      } else {
-        setMessages((prev: Message[]) => {
-          const updated = [...prev];
-          const lastMessage = updated[updated.length - 1];
-          if (
-            lastMessage &&
-            lastMessage.role === "assistant" &&
-            !lastMessage.content
-          ) {
-            updated[updated.length - 1] = {
-              ...lastMessage,
-              content: `Sorry, I encountered an error: ${errorMessage}. Please check the console for more details.`,
-            };
-          } else {
-            updated.push({
-              id: (Date.now() + 1).toString(),
-              role: "assistant",
-              content: `Sorry, I encountered an error: ${errorMessage}. Please check the console for more details.`,
-              timestamp: new Date(),
-            });
-          }
-          return updated;
-        });
-      }
+      if (!received) showError(GENERIC_ERROR);
+    } catch {
+      showError(GENERIC_ERROR);
     } finally {
       setIsLoading(false);
     }
@@ -286,208 +245,120 @@ const ChatbotWidget = ({
 
   return (
     <>
-      {/* Chat Button */}
-      <AnimatePresence>
-        {!isOpen && (
-          <motion.button
-            initial={{ scale: 0 }}
-            animate={{ scale: 1 }}
-            exit={{ scale: 0 }}
-            whileHover={{ scale: 1.1 }}
-            whileTap={{ scale: 0.9 }}
-            onClick={onToggle}
-            className="fixed bottom-6 right-6 w-16 h-16 bg-accent rounded-full shadow-lg flex items-center justify-center z-50 hover:shadow-xl transition-shadow"
-          >
-            <MessageCircle className="w-8 h-8 text-bg" />
-          </motion.button>
-        )}
-      </AnimatePresence>
+      {!isOpen && !hideLauncher && (
+        <button
+          className="chat-fab"
+          type="button"
+          onClick={onToggle}
+          aria-label="Open the portfolio assistant"
+        >
+          <span className="chat-fab__icon" aria-hidden="true">
+            <MessageCircle size={17} />
+          </span>
+          <span>Ask about my work</span>
+        </button>
+      )}
 
-      {/* Chat Window */}
-      <AnimatePresence>
-        {isOpen && (
-          <motion.div
-            initial={{ opacity: 0, scale: 0.8, y: 20 }}
-            animate={{ opacity: 1, scale: 1, y: 0 }}
-            exit={{ opacity: 0, scale: 0.8, y: 20 }}
-            className="fixed bottom-6 right-6 w-96 h-[600px] bg-surface rounded-xl shadow-2xl border border-border flex flex-col z-50 overflow-hidden"
-          >
-            {/* Header */}
-            <div className="bg-accent p-4 flex items-center justify-between">
-              <div className="flex items-center gap-3">
-                <Bot className="w-6 h-6 text-bg" />
-                <h3 className="text-bg font-semibold">Portfolio Assistant</h3>
-              </div>
-              <button
-                onClick={onToggle}
-                className="text-bg hover:opacity-80 transition-opacity"
-              >
-                <X size={20} />
-              </button>
+      {isOpen && (
+        <section
+          className="chat-panel glass"
+          role="dialog"
+          aria-label="Portfolio assistant"
+        >
+          <header className="chat-panel__head">
+            <div>
+              <strong>Portfolio assistant</strong>
+              <span className="mono">AI · answers about Manish's work</span>
             </div>
-
-            {/* Messages */}
-            <div className="flex-1 overflow-y-auto p-4 space-y-4">
-              {messages.map((message) => (
-                <motion.div
-                  key={message.id}
-                  initial={{ opacity: 0, y: 10 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  className={`flex gap-3 ${message.role === "user" ? "justify-end" : "justify-start"}`}
-                >
-                  {message.role === "assistant" && (
-                    <div className="w-8 h-8 rounded-full bg-accent flex items-center justify-center flex-shrink-0">
-                      <Bot className="w-5 h-5 text-bg" />
-                    </div>
-                  )}
-                  <div
-                    className={`max-w-[80%] rounded-lg p-4 ${
-                      message.role === "user"
-                        ? "bg-accent text-bg"
-                        : "bg-surface-2 text-text border border-border"
-                    }`}
-                  >
-                    <div className="text-sm leading-relaxed break-words whitespace-pre-wrap">
-                      {message.role === "assistant" &&
-                      message.id === "1" &&
-                      !greetingDone ? (
-                        <TypewriterText
-                          text={INITIAL_GREETING}
-                          speed={28}
-                          showCursor
-                          onComplete={() => {
-                            setGreetingDone(true);
-                            setMessages((prev) =>
-                              prev.map((m) =>
-                                m.id === "1"
-                                  ? { ...m, content: INITIAL_GREETING }
-                                  : m,
-                              ),
-                            );
-                          }}
-                        />
-                      ) : message.role === "assistant" ? (
-                        (() => {
-                          const content = removeReasoningTags(message.content);
-                          // Find question sentences (text ending with ?)
-                          const questionRegex = /([^.!?]*\?)/g;
-                          const parts: Array<{
-                            text: string;
-                            isQuestion: boolean;
-                          }> = [];
-                          let lastIndex = 0;
-                          let match;
-
-                          while (
-                            (match = questionRegex.exec(content)) !== null
-                          ) {
-                            // Add text before question
-                            if (match.index > lastIndex) {
-                              parts.push({
-                                text: content.substring(lastIndex, match.index),
-                                isQuestion: false,
-                              });
-                            }
-                            // Add question
-                            parts.push({ text: match[0], isQuestion: true });
-                            lastIndex = match.index + match[0].length;
-                          }
-
-                          // Add remaining text
-                          if (lastIndex < content.length) {
-                            parts.push({
-                              text: content.substring(lastIndex),
-                              isQuestion: false,
-                            });
-                          }
-
-                          // If no questions found, return content as-is
-                          if (parts.length === 0) {
-                            return <span>{content}</span>;
-                          }
-
-                          return (
-                            <>
-                              {parts.map((part, index) => (
-                                <span
-                                  key={index}
-                                  className={
-                                    part.isQuestion
-                                      ? "text-accent font-medium"
-                                      : ""
-                                  }
-                                >
-                                  {part.text}
-                                </span>
-                              ))}
-                            </>
-                          );
-                        })()
-                      ) : (
-                        message.content
-                      )}
-                    </div>
-                  </div>
-                  {message.role === "user" && (
-                    <div className="w-8 h-8 rounded-full bg-surface-2 border border-border flex items-center justify-center flex-shrink-0">
-                      <User className="w-5 h-5 text-accent" />
-                    </div>
-                  )}
-                </motion.div>
-              ))}
-              {/* Loading indicator removed - responses stream directly */}
-              <div ref={messagesEndRef} />
-            </div>
-
-            {/* Quick Prompts */}
-            {messages.length === 1 && (
-              <div className="px-4 pb-2">
-                <div className="text-xs text-muted mb-2">
-                  Quick prompts:
-                </div>
-                <div className="flex flex-wrap gap-2">
-                  {quickPrompts.map((prompt) => (
-                    <button
-                      key={prompt}
-                      onClick={() => handleQuickPrompt(prompt)}
-                      className="text-xs px-3 py-1 bg-surface-2 hover:bg-accent/10 hover:text-accent rounded-md text-muted transition-colors border border-border"
-                    >
-                      {prompt}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            {/* Input */}
-            <form
-              onSubmit={handleSubmit}
-              className="p-4 border-t border-border"
+            <button
+              className="chat-close"
+              type="button"
+              onClick={onToggle}
+              aria-label="Close the portfolio assistant"
             >
-              <div className="flex gap-2">
-                <input
-                  ref={inputRef}
-                  type="text"
-                  value={input}
-                  onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-                    setInput(e.target.value)
-                  }
-                  placeholder="Ask me anything..."
-                  className="flex-1 bg-surface-2 text-text rounded-lg px-4 py-2 focus:outline-none focus:ring-2 focus:ring-accent placeholder:text-muted"
-                  disabled={isLoading}
-                />
-                <button
-                  type="submit"
-                  disabled={isLoading || !input.trim()}
-                  className="bg-accent hover:bg-accent-hover disabled:bg-muted disabled:cursor-not-allowed text-bg rounded-lg px-4 py-2 transition-colors"
+              <X size={18} aria-hidden />
+            </button>
+          </header>
+
+          <div className="chat-log" aria-live="polite">
+            {messages.map((message) => {
+              const isGreeting = message.id === "1" && !greetingDone;
+              const text =
+                message.role === "assistant"
+                  ? removeReasoningTags(message.content)
+                  : message.content;
+              return (
+                <div
+                  key={message.id}
+                  className={`chat-msg ${message.role === "user" ? "chat-msg--user" : ""} ${message.isError ? "chat-msg--error" : ""}`}
                 >
-                  <Send size={20} />
+                  {isGreeting ? (
+                    <TypewriterText
+                      text={INITIAL_GREETING}
+                      speed={28}
+                      showCursor
+                      onComplete={() => {
+                        setGreetingDone(true);
+                        setMessages((prev) =>
+                          prev.map((m) =>
+                            m.id === "1" ? { ...m, content: INITIAL_GREETING } : m,
+                          ),
+                        );
+                      }}
+                    />
+                  ) : text ? (
+                    text
+                  ) : (
+                    <span className="chat-typing" aria-label="Assistant is replying">
+                      <i />
+                      <i />
+                      <i />
+                    </span>
+                  )}
+                </div>
+              );
+            })}
+            <div ref={messagesEndRef} />
+          </div>
+
+          {messages.length === 1 && (
+            <div className="chat-prompts" aria-label="Suggested questions">
+              {quickPrompts.map((prompt) => (
+                <button
+                  key={prompt}
+                  type="button"
+                  onClick={() => handleQuickPrompt(prompt)}
+                >
+                  {prompt}
                 </button>
-              </div>
-            </form>
-          </motion.div>
-        )}
-      </AnimatePresence>
+              ))}
+            </div>
+          )}
+
+          <form className="chat-form" onSubmit={handleSubmit}>
+            <input
+              ref={inputRef}
+              type="text"
+              value={input}
+              onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
+                setInput(e.target.value)
+              }
+              placeholder="Ask about projects, stack, experience"
+              aria-label="Your question"
+              maxLength={1000}
+              disabled={isLoading}
+            />
+            <button
+              type="submit"
+              disabled={isLoading || !input.trim()}
+              aria-label="Send question"
+            >
+              <Send size={18} aria-hidden />
+            </button>
+          </form>
+          <p className="chat-note">AI-generated answers can be wrong. Check the resume for details.</p>
+        </section>
+      )}
     </>
   );
 };

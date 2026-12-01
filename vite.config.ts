@@ -7,7 +7,7 @@ export default defineConfig({
     port: 3000,
     proxy: {
       '/api': {
-        target: process.env.VITE_API_URL || 'https://ragbackend-pj8k.onrender.com',
+        target: 'http://localhost:8787', // the chat worker running under `wrangler dev`,
         changeOrigin: true,
       },
     },
